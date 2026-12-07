@@ -1,0 +1,103 @@
+{
+  "name": "@crafter/telemetry",
+  "version": "0.1.0",
+  "description": "Zero-dependency observability primitives, MCP OpenTelemetry spans, Next.js instrumentation, AI SDK telemetry, Astro middleware, and client beacons for Crafter Station.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "author": "Crafter Station (https://crafterstation.com)",
+  "homepage": "https://github.com/crafter-station/telemetry#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/crafter-station/telemetry.git"
+  },
+  "bugs": {
+    "url": "https://github.com/crafter-station/telemetry/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "telemetry",
+    "observability",
+    "opentelemetry",
+    "otel",
+    "vercel",
+    "nextjs",
+    "mcp",
+    "ai-sdk",
+    "astro",
+    "crafter-station"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.js"
+    },
+    "./next": {
+      "types": "./dist/next.d.ts",
+      "import": "./dist/next.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "import": "./dist/mcp.js"
+    },
+    "./ai": {
+      "types": "./dist/ai.d.ts",
+      "import": "./dist/ai.js"
+    },
+    "./astro": {
+      "types": "./dist/astro.d.ts",
+      "import": "./dist/astro.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "import": "./dist/client.js"
+    }
+  },
+  "files": [
+    "dist",
+    "swift",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && bunx tsc -p tsconfig.build.json",
+    "typecheck": "bunx tsc --noEmit",
+    "lint": "bunx biome check src tests",
+    "lint:fix": "bunx biome check --write src tests",
+    "test": "bun test",
+    "prepublishOnly": "bun run typecheck && bun run lint && bun test && bun run build"
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "@opentelemetry/api": ">=1.9.0",
+    "@vercel/otel": ">=2.0.0",
+    "next": ">=15.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@opentelemetry/api": {
+      "optional": true
+    },
+    "@vercel/otel": {
+      "optional": true
+    },
+    "next": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/bun": "^1.2.15",
+    "@types/node": "^22.15.0",
+    "@vercel/otel": "^2.3.0",
+    "typescript": "^5.8.3"
+  }
+}
