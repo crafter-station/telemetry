@@ -1,6 +1,6 @@
 {
   "name": "@crafter/telemetry",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency observability primitives, MCP OpenTelemetry spans, Next.js instrumentation, AI SDK telemetry, Astro middleware, and client beacons for Crafter Station.",
   "type": "module",
   "license": "Apache-2.0",
