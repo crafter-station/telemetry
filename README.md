@@ -18,14 +18,17 @@ bun add @vercel/otel @opentelemetry/api
 
 | Entrypoint | Purpose | Runtime dependencies |
 | --- | --- | --- |
-| `@crafter/telemetry` | Barrel export (`core`, `mcp`, `ai`, `client`) | None |
-| `@crafter/telemetry/core` | Route normalization, traffic classification, redaction, W3C traceparent/tracestate, causal error fingerprinting, daily IP hashing, canonical JSON logger + fail-open event shipper | Node built-in `node:crypto` |
-| `@crafter/telemetry/mcp` | Zero-dependency OpenTelemetry MCP `SERVER` span emitter (SEP-414 traceparent links, bounded client vocabulary, 6-state `RpcOutcome`) | None |
+| `@crafter/telemetry` | Barrel export (`core`, `mcp`, `ai`, `client`, `feedback`) | None |
+| `@crafter/telemetry/core` | Route normalization, traffic classification, redaction, W3C traceparent/tracestate, causal error fingerprinting, daily IP hashing, canonical JSON logger + fail-open event shipper, pure-TS SHA-256/HMAC crypto | None |
+| `@crafter/telemetry/mcp` | Zero-dependency OpenTelemetry MCP `SERVER` span emitter (SEP-414 traceparent links, bounded client vocabulary, 6-state `RpcOutcome`, synthetic-probe policy) | None |
 | `@crafter/telemetry/next` | `@vercel/otel` wrapper with `RedactRequestHeadersSpanProcessor`, `"auto"` span processor preservation, optional OTLP dual-export, and Next.js 15/16 `onRequestError` handler | `@vercel/otel` (optional peer) |
 | `@crafter/telemetry/ai` | Safe-by-default Vercel AI SDK `experimental_telemetry` builder (`recordInputs: false`, `recordOutputs: false`) | None |
-| `@crafter/telemetry/astro` | Astro middleware that propagates/creates `traceparent`, stamps `x-trace-id`, normalizes routes, and reports unhandled errors | Node built-in `node:crypto` |
+| `@crafter/telemetry/astro` | Astro middleware that propagates/creates `traceparent`, stamps `x-trace-id`, normalizes routes, and reports unhandled errors | None |
 | `@crafter/telemetry/client` | Browser, Expo, and CLI beacon helper (`traceHeaders`, `sendBeacon` / `fetch keepalive`, `CRAFTER_TELEMETRY=0` opt-out) | None |
+| `@crafter/telemetry/feedback` | `crafter.feedback/v1` validator, PII redaction, query-context sanitizer, dedupe keys, HMAC-SHA256 signing/verification, relay helper | None |
 | `swift/CrafterTelemetry.swift` | Zero-dependency Swift companion (`URLRequest` header injector + async error beacon) | Foundation only |
+
+Every JS entrypoint is pure TypeScript with zero `dependencies` and zero `node:` imports, so it runs unchanged on Node, Bun, Edge, and Cloudflare Workers.
 
 ## Usage
 
@@ -74,6 +77,53 @@ const span = startMcpMessageTelemetry(request, jsonRpcMessage, {
 
 span.recordResult({ content: [{ type: "text", text: "ok" }] });
 ```
+
+Synthetic traffic (canary probes) is detected with `isSyntheticRequest` from the `crafter-rsi-probe/<version>` user agent or an `x-crafter-synthetic` header. `syntheticPolicy` controls what happens to its spans: `"drop"` (default) returns a no-op handle that emits zero spans, `"tag"` keeps the span and sets `vercel.rpc.client.name = "synthetic"`. It only affects analytics and never bypasses rate limits.
+
+```ts
+import { isSyntheticRequest, startMcpMessageTelemetry } from "@crafter/telemetry/mcp";
+
+if (isSyntheticRequest(request)) return; // skip probe traffic early if you prefer
+
+startMcpMessageTelemetry(request, jsonRpcMessage, {
+  route: "mcp",
+  registeredTools,
+  syntheticPolicy: "tag",
+});
+
+// Attach structured server-side friction (parameter names only, never values).
+span.recordResult({ isError: true }, { "amigable.error.param": "by" });
+span.recordJsonRpcError(-32602, undefined, { "amigable.error.param": "entity" });
+```
+
+### Feedback Relay (`@crafter/telemetry/feedback`)
+
+```ts
+import {
+  createFeedbackRelay,
+  parseFeedbackSubmission,
+  submitFeedbackHttp,
+} from "@crafter/telemetry/feedback";
+
+const relay = createFeedbackRelay({
+  rsiUrl: "https://rsi.crafter.run/api/ingest/feedback",
+  signingKey: process.env.RSI_FEEDBACK_HMAC_KEY ?? "",
+  app: "amigable",
+  repo: "crafter-research/amigable",
+  registeredTools: toolNames,
+});
+
+const result = await relay({ payload: body, ip: clientIp });
+// -> { ok: true, id: "fb_...", dedupeKey: "..." } | { ok: false, status, error }
+
+// CLI / stdio path: public, unauthenticated, PII-redacted, opt-out aware.
+await submitFeedbackHttp({
+  endpoint: "https://amigable.crafter.ing/api/feedback",
+  payload: body,
+});
+```
+
+`parseFeedbackSubmission` validates `crafter.feedback/v1` and returns `{ ok: true, value } | { ok: false, error }`. It strips server-owned `app`/`repo`, checks `tool` against `registeredTools`, and sanitizes `queryContext` (max 20 keys, 11-digit RUCs kept under `entity`, `cursor` replaced with `<cursor:len>`, everything else redacted). `redactFeedbackPii` removes emails, phones, 8-digit DNIs, bearer/`sk_`/`ghp_`/`re_` tokens, local paths, and non-allowlisted URLs. Payloads are signed with `signFeedbackPayload` / `verifyFeedbackSignature` (`sha256=<hex>` over `${timestampSec}.${rawBody}`, 300s skew), and `createFeedbackRelay` hashes each IP per UTC day with HMAC-SHA256 before POSTing. Everything is pure TS: no `node:crypto`, so the relay also runs on Edge and Workers.
 
 ### AI SDK (`@crafter/telemetry/ai`)
 
@@ -172,6 +222,7 @@ telemetry.injectHeaders(into: &request)
 
 - `CRAFTER_OTLP_TRACES_URL` / `OTLP_TRACES_URL`: Optional OTLP/HTTP JSON endpoint attached to `@vercel/otel` alongside `"auto"` span processing.
 - `CRAFTER_TELEMETRY=0`: Disables client telemetry emission in `@crafter/telemetry/client` and `CrafterTelemetry.swift`.
+- `AMIGABLE_FEEDBACK=0`, `CRAFTER_FEEDBACK=0`, `DO_NOT_TRACK=1`: Disables `submitFeedbackHttp` and client-side feedback relays.
 
 ## License
 

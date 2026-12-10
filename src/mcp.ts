@@ -16,6 +16,62 @@ export const VERCEL_RPC_ATTRIBUTES = {
 
 export type OtelAttributes = Record<string, string | number | boolean>;
 
+const SYNTHETIC_USER_AGENT_RX = /^crafter-rsi-probe\//i;
+const SYNTHETIC_HEADER = "x-crafter-synthetic";
+const SYNTHETIC_CLIENT_NAME = "synthetic";
+
+export type SyntheticRequestInput =
+  | Request
+  | Headers
+  | Pick<Headers, "get">
+  | Record<string, string | string[] | undefined>;
+
+function readRequestHeader(
+  input: SyntheticRequestInput,
+  name: string,
+): string | undefined {
+  if (input === null || typeof input !== "object") return undefined;
+
+  const candidate = input as {
+    get?: unknown;
+    headers?: unknown;
+  };
+  if (typeof candidate.get === "function") {
+    const value = (input as Pick<Headers, "get">).get(name);
+    return typeof value === "string" ? value : undefined;
+  }
+  const nested = candidate.headers as Pick<Headers, "get"> | undefined;
+  if (nested && typeof nested.get === "function") {
+    const value = nested.get(name);
+    return typeof value === "string" ? value : undefined;
+  }
+
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(
+    input as Record<string, string | string[] | undefined>,
+  )) {
+    if (key.toLowerCase() !== target) continue;
+    if (typeof value === "string") return value;
+    if (Array.isArray(value)) return value[0];
+    return undefined;
+  }
+  return undefined;
+}
+
+export function isSyntheticRequest(input: SyntheticRequestInput): boolean {
+  const userAgent = readRequestHeader(input, "user-agent");
+  if (
+    typeof userAgent === "string" &&
+    SYNTHETIC_USER_AGENT_RX.test(userAgent.trim())
+  ) {
+    return true;
+  }
+  const flag = readRequestHeader(input, SYNTHETIC_HEADER);
+  if (typeof flag !== "string") return false;
+  const normalized = flag.trim().toLowerCase();
+  return normalized !== "" && normalized !== "0" && normalized !== "false";
+}
+
 interface OtelSpan {
   setStatus(status: { code: number }): unknown;
   end(): void;
@@ -78,6 +134,7 @@ export interface McpTelemetryOptions {
   registeredTools?: ReadonlySet<string>;
   registeredPrompts?: ReadonlySet<string>;
   extraKnownMethods?: ReadonlySet<string>;
+  syntheticPolicy?: "drop" | "tag";
   classifyToolError?: (
     result: Record<string, unknown>,
   ) => ClassifiedMcpFailure | undefined;
@@ -85,8 +142,15 @@ export interface McpTelemetryOptions {
 
 export interface McpMessageTelemetry {
   recordNotification(): void;
-  recordResult(result: Record<string, unknown>): void;
-  recordJsonRpcError(code: number, override?: ClassifiedMcpFailure): void;
+  recordResult(
+    result: Record<string, unknown>,
+    extraAttributes?: OtelAttributes,
+  ): void;
+  recordJsonRpcError(
+    code: number,
+    override?: ClassifiedMcpFailure,
+    extraAttributes?: OtelAttributes,
+  ): void;
   recordCancelled(): void;
 }
 
@@ -124,6 +188,7 @@ const KNOWN_MCP_METHODS = new Set([
 ]);
 
 const SPECIFIC_CLIENT_RULES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^crafter-rsi-probe\b/i, "rsi-probe"],
   [/claude-code/i, "claude-code"],
   [/codex/i, "codex"],
   [/Visual Studio Code|\bvscode\b|copilot/i, "vscode"],
@@ -303,6 +368,11 @@ export function startMcpMessageTelemetry(
   msg: Record<string, unknown>,
   opts: McpTelemetryOptions = {},
 ): McpMessageTelemetry {
+  const synthetic = isSyntheticRequest(req.headers);
+  if (synthetic && (opts.syntheticPolicy ?? "drop") === "drop") {
+    return NOOP_TELEMETRY;
+  }
+
   let tracing: McpTracing | undefined;
   try {
     tracing = getMcpTracing(opts.tracerName ?? DEFAULT_TRACER_NAME);
@@ -327,10 +397,9 @@ export function startMcpMessageTelemetry(
     method === "initialize" && params && isPlainObject(params.clientInfo)
       ? params.clientInfo.name
       : undefined;
-  const clientName = mcpClientName(
-    req.headers.get("user-agent"),
-    clientInfoName,
-  );
+  const clientName = synthetic
+    ? SYNTHETIC_CLIENT_NAME
+    : mcpClientName(req.headers.get("user-agent"), clientInfoName);
   const requestProtocolVersion =
     datedProtocolVersion(meta?.[META_PROTOCOL_VERSION]) ??
     datedProtocolVersion(req.headers.get("mcp-protocol-version"));
@@ -350,6 +419,7 @@ export function startMcpMessageTelemetry(
     errorType?: string;
     rpcErrorCode?: number;
     negotiatedVersion?: string;
+    extraAttributes?: OtelAttributes;
   }) => {
     if (finished || !tracing) return;
     finished = true;
@@ -361,6 +431,18 @@ export function startMcpMessageTelemetry(
         [VERCEL_RPC_ATTRIBUTES.authOutcome]: authOutcome,
         [VERCEL_RPC_ATTRIBUTES.outcome]: input.outcome,
       };
+      if (input.extraAttributes) {
+        for (const [key, value] of Object.entries(input.extraAttributes)) {
+          if (Object.hasOwn(attributes, key)) continue;
+          if (
+            typeof value === "string" ||
+            typeof value === "number" ||
+            typeof value === "boolean"
+          ) {
+            attributes[key] = value;
+          }
+        }
+      }
       if (method === "tools/call") {
         attributes["gen_ai.operation.name"] = "execute_tool";
       }
@@ -412,13 +494,13 @@ export function startMcpMessageTelemetry(
     recordNotification() {
       emit({ outcome: "success" });
     },
-    recordResult(result) {
+    recordResult(result, extraAttributes) {
       const negotiatedVersion =
         method === "initialize"
           ? datedProtocolVersion(result.protocolVersion)
           : undefined;
       if (result.resultType === "input_required") {
-        emit({ outcome: "input_required", negotiatedVersion });
+        emit({ outcome: "input_required", negotiatedVersion, extraAttributes });
         return;
       }
       if (method === "tools/call" && result.isError === true) {
@@ -430,14 +512,19 @@ export function startMcpMessageTelemetry(
           outcome: classified.outcome,
           errorType: normalizeErrorType(classified.errorType, "tool_error"),
           negotiatedVersion,
+          extraAttributes,
         });
         return;
       }
-      emit({ outcome: "success", negotiatedVersion });
+      emit({ outcome: "success", negotiatedVersion, extraAttributes });
     },
-    recordJsonRpcError(code, override) {
+    recordJsonRpcError(code, override, extraAttributes) {
       if (code === URL_ELICITATION_REQUIRED) {
-        emit({ outcome: "input_required", rpcErrorCode: code });
+        emit({
+          outcome: "input_required",
+          rpcErrorCode: code,
+          extraAttributes,
+        });
         return;
       }
       const failure = override ?? classifyRpcError(code);
@@ -445,6 +532,7 @@ export function startMcpMessageTelemetry(
         outcome: failure.outcome,
         errorType: failure.errorType,
         rpcErrorCode: code,
+        extraAttributes,
       });
     },
     recordCancelled() {

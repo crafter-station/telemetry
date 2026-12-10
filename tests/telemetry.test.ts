@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash, createHmac } from "node:crypto";
 import { OTLPHttpJsonTraceExporter } from "@vercel/otel";
 import { crafterAiTelemetry } from "../src/ai.js";
 import { createAstroTelemetryMiddleware } from "../src/astro.js";
@@ -18,12 +19,23 @@ import {
   redactUrl,
   shipEvent,
 } from "../src/core.js";
+import {
+  computeFeedbackDedupeKey,
+  createFeedbackRelay,
+  parseFeedbackSubmission,
+  redactFeedbackPii,
+  sanitizeQueryContext,
+  signFeedbackPayload,
+  submitFeedbackHttp,
+  verifyFeedbackSignature,
+} from "../src/feedback.js";
 import * as rootBarrel from "../src/index.js";
 import {
   META_PROTOCOL_VERSION,
   SPAN_KIND_SERVER,
   SPAN_STATUS_ERROR,
   VERCEL_RPC_ATTRIBUTES,
+  isSyntheticRequest,
   knownMcpMethod,
   mcpClientName,
   recordMcpErrorSpan,
@@ -35,6 +47,7 @@ import {
   createOnRequestError,
   registerCrafterTelemetry,
 } from "../src/next.js";
+import { hmacSha256Hex, sha256Hex, timingSafeEqualHex } from "../src/shared.js";
 
 const GLOBAL_OTEL_API_KEY = Symbol.for("opentelemetry.js.api.1");
 
@@ -117,6 +130,9 @@ afterEach(() => {
   Reflect.deleteProperty(process.env, "CRAFTER_OTLP_TRACES_URL");
   Reflect.deleteProperty(process.env, "OTLP_TRACES_URL");
   Reflect.deleteProperty(process.env, "CRAFTER_TELEMETRY");
+  Reflect.deleteProperty(process.env, "AMIGABLE_FEEDBACK");
+  Reflect.deleteProperty(process.env, "CRAFTER_FEEDBACK");
+  Reflect.deleteProperty(process.env, "DO_NOT_TRACK");
 });
 
 describe("core primitives", () => {
@@ -980,5 +996,764 @@ describe("Client beacon helper", () => {
     expect(typeof rootBarrel.crafterAiTelemetry).toBe("function");
     expect(typeof rootBarrel.createTelemetryClient).toBe("function");
     expect("registerCrafterTelemetry" in rootBarrel).toBe(false);
+  });
+
+  test("root barrel re-exports shared crypto and feedback helpers", () => {
+    expect(typeof rootBarrel.sha256Hex).toBe("function");
+    expect(typeof rootBarrel.hmacSha256Hex).toBe("function");
+    expect(typeof rootBarrel.timingSafeEqualHex).toBe("function");
+    expect(typeof rootBarrel.parseFeedbackSubmission).toBe("function");
+    expect(typeof rootBarrel.signFeedbackPayload).toBe("function");
+    expect(typeof rootBarrel.createFeedbackRelay).toBe("function");
+    expect(rootBarrel.FEEDBACK_SCHEMA).toBe("crafter.feedback/v1");
+  });
+});
+
+describe("shared crypto primitives", () => {
+  test("sha256Hex matches node:crypto for ASCII, block boundaries, and multibyte input", () => {
+    const inputs = [
+      "",
+      "abc",
+      "a".repeat(55),
+      "a".repeat(56),
+      "a".repeat(64),
+      "ñandú 中文 🚀",
+      "x".repeat(5000),
+    ];
+    for (const input of inputs) {
+      expect(sha256Hex(input)).toBe(
+        createHash("sha256").update(input).digest("hex"),
+      );
+    }
+  });
+
+  test("hmacSha256Hex matches node:crypto createHmac across key and message shapes", () => {
+    const cases: Array<[string, string]> = [
+      ["", ""],
+      ["secret-key", "auditoria mcp"],
+      ["k".repeat(63), "short key"],
+      ["k".repeat(64), "block-size key"],
+      ["k".repeat(65), "long key gets hashed first"],
+      ["clave-ñ", "cuerpo con acentos 🚀"],
+      ["key", "x".repeat(4000)],
+    ];
+    for (const [key, message] of cases) {
+      expect(hmacSha256Hex(key, message)).toBe(
+        createHmac("sha256", key).update(message).digest("hex"),
+      );
+    }
+  });
+
+  test("timingSafeEqualHex compares digests without length shortcuts", () => {
+    expect(timingSafeEqualHex("deadbeef", "DEADBEEF")).toBe(true);
+    expect(timingSafeEqualHex("deadbeef", "deadbeee")).toBe(false);
+    expect(timingSafeEqualHex("deadbeef", "deadbeef00")).toBe(false);
+    expect(timingSafeEqualHex("", "0")).toBe(false);
+    expect(timingSafeEqualHex("", "")).toBe(true);
+  });
+});
+
+describe("feedback signatures", () => {
+  const key = "relay-key";
+  const rawBody = JSON.stringify({ schema: "crafter.feedback/v1" });
+  const nowSec = 1_800_000_000;
+
+  test("signs sha256=<hex> over `${timestamp}.${rawBody}` and verifies", () => {
+    const signature = signFeedbackPayload(key, nowSec, rawBody);
+    expect(signature).toBe(
+      `sha256=${createHmac("sha256", key).update(`${nowSec}.${rawBody}`).digest("hex")}`,
+    );
+    expect(
+      verifyFeedbackSignature({
+        key,
+        timestampHeader: String(nowSec),
+        signatureHeader: signature,
+        rawBody,
+        nowSec,
+      }),
+    ).toBe(true);
+  });
+
+  test("rejects bad signatures, wrong keys, malformed headers, and skew over 300s", () => {
+    const signature = signFeedbackPayload(key, nowSec, rawBody);
+
+    expect(
+      verifyFeedbackSignature({
+        key: "other-key",
+        timestampHeader: String(nowSec),
+        signatureHeader: signature,
+        rawBody,
+        nowSec,
+      }),
+    ).toBe(false);
+    expect(
+      verifyFeedbackSignature({
+        key,
+        timestampHeader: String(nowSec),
+        signatureHeader: `sha256=${"0".repeat(64)}`,
+        rawBody,
+        nowSec,
+      }),
+    ).toBe(false);
+    expect(
+      verifyFeedbackSignature({
+        key,
+        timestampHeader: String(nowSec),
+        signatureHeader: signature,
+        rawBody: `${rawBody} `,
+        nowSec,
+      }),
+    ).toBe(false);
+    expect(
+      verifyFeedbackSignature({
+        key,
+        timestampHeader: String(nowSec),
+        signatureHeader: `md5=${signature.slice(6)}`,
+        rawBody,
+        nowSec,
+      }),
+    ).toBe(false);
+    expect(
+      verifyFeedbackSignature({
+        key,
+        timestampHeader: "not-a-number",
+        signatureHeader: signature,
+        rawBody,
+        nowSec,
+      }),
+    ).toBe(false);
+    expect(
+      verifyFeedbackSignature({
+        key,
+        timestampHeader: String(nowSec),
+        signatureHeader: null,
+        rawBody,
+        nowSec,
+      }),
+    ).toBe(false);
+
+    expect(
+      verifyFeedbackSignature({
+        key,
+        timestampHeader: String(nowSec),
+        signatureHeader: signature,
+        rawBody,
+        nowSec: nowSec + 300,
+      }),
+    ).toBe(true);
+    expect(
+      verifyFeedbackSignature({
+        key,
+        timestampHeader: String(nowSec),
+        signatureHeader: signature,
+        rawBody,
+        nowSec: nowSec + 301,
+      }),
+    ).toBe(false);
+    expect(
+      verifyFeedbackSignature({
+        key,
+        timestampHeader: String(nowSec),
+        signatureHeader: signature,
+        rawBody,
+        nowSec: nowSec + 2000,
+        maxSkewSec: 3600,
+      }),
+    ).toBe(true);
+  });
+});
+
+describe("synthetic request handling", () => {
+  const probeRequest = new Request("https://amigable.crafter.ing/mcp", {
+    method: "POST",
+    headers: {
+      "user-agent": "crafter-rsi-probe/1.0",
+      "x-crafter-synthetic": "rsi-probe",
+    },
+  });
+  const probeMessage = {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "search_entity" },
+  };
+
+  test("detects probe user agents and the synthetic header", () => {
+    expect(isSyntheticRequest(probeRequest)).toBe(true);
+    expect(
+      isSyntheticRequest(
+        new Headers({ "user-agent": "crafter-rsi-probe/1.0" }),
+      ),
+    ).toBe(true);
+    expect(isSyntheticRequest({ "User-Agent": "Crafter-RSI-Probe/2.0" })).toBe(
+      true,
+    );
+    expect(isSyntheticRequest({ "x-crafter-synthetic": "rsi-probe" })).toBe(
+      true,
+    );
+    expect(
+      isSyntheticRequest(new Headers({ "x-crafter-synthetic": "1" })),
+    ).toBe(true);
+    expect(isSyntheticRequest({ "x-crafter-synthetic": ["rsi-probe"] })).toBe(
+      true,
+    );
+  });
+
+  test("ignores real clients and empty flags", () => {
+    expect(
+      isSyntheticRequest(
+        new Request("https://amigable.crafter.ing/mcp", {
+          headers: { "user-agent": "Claude-User/1.0" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isSyntheticRequest({ "user-agent": "crafter-rsi-probe-extra" }),
+    ).toBe(false);
+    expect(isSyntheticRequest({ "x-crafter-synthetic": "0" })).toBe(false);
+    expect(isSyntheticRequest({ "x-crafter-synthetic": "" })).toBe(false);
+    expect(isSyntheticRequest({})).toBe(false);
+  });
+
+  test("drops probe spans by default and reports zero emissions", () => {
+    const otel = installMockOtel();
+    cleanup = otel.restore;
+
+    const telemetry = startMcpMessageTelemetry(probeRequest, probeMessage, {
+      registeredTools: new Set(["search_entity"]),
+    });
+    telemetry.recordResult({ content: [] });
+    telemetry.recordJsonRpcError(-32602);
+    telemetry.recordNotification();
+    telemetry.recordCancelled();
+
+    expect(otel.spans).toHaveLength(0);
+  });
+
+  test("tags probe spans as synthetic when policy is tag", () => {
+    const otel = installMockOtel();
+    cleanup = otel.restore;
+
+    const telemetry = startMcpMessageTelemetry(probeRequest, probeMessage, {
+      registeredTools: new Set(["search_entity"]),
+      syntheticPolicy: "tag",
+    });
+    telemetry.recordResult({ content: [] });
+
+    expect(otel.spans).toHaveLength(1);
+    expect(otel.spans[0]?.name).toBe("tools/call search_entity");
+    expect(otel.spans[0]?.attributes[VERCEL_RPC_ATTRIBUTES.clientName]).toBe(
+      "synthetic",
+    );
+  });
+
+  test("names direct probe user agents rsi-probe", () => {
+    expect(mcpClientName("crafter-rsi-probe/1.0")).toBe("rsi-probe");
+    expect(mcpClientName("Crafter-RSI-Probe/2.0")).toBe("rsi-probe");
+    expect(mcpClientName("crafter-probe/1.0")).toBe("other");
+  });
+
+  test("attaches extra attributes to result and error spans without overriding core ones", () => {
+    const otel = installMockOtel();
+    cleanup = otel.restore;
+
+    const req = new Request("https://amigable.crafter.ing/mcp", {
+      method: "POST",
+      headers: { "user-agent": "Claude-User/1.0" },
+    });
+    const opts = { registeredTools: new Set(["search_entity"]) };
+
+    const toolError = startMcpMessageTelemetry(
+      req,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "search_entity" },
+      },
+      opts,
+    );
+    toolError.recordResult(
+      { isError: true },
+      {
+        "amigable.error.param": "by",
+        [VERCEL_RPC_ATTRIBUTES.outcome]: "hijacked",
+      },
+    );
+
+    const inputError = startMcpMessageTelemetry(
+      req,
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "search_entity" },
+      },
+      opts,
+    );
+    inputError.recordJsonRpcError(-32602, undefined, {
+      "amigable.error.param": "entity",
+    });
+
+    expect(otel.spans).toHaveLength(2);
+    expect(otel.spans[0]?.attributes["amigable.error.param"]).toBe("by");
+    expect(otel.spans[0]?.attributes[VERCEL_RPC_ATTRIBUTES.outcome]).toBe(
+      "tool_error",
+    );
+    expect(otel.spans[1]?.attributes["amigable.error.param"]).toBe("entity");
+    expect(otel.spans[1]?.attributes[VERCEL_RPC_ATTRIBUTES.outcome]).toBe(
+      "request_error",
+    );
+  });
+});
+
+describe("feedback PII redaction", () => {
+  test("redacts emails, phones, DNIs, tokens, local paths, and untrusted URLs", () => {
+    const input = [
+      "correo railly@crafter.ing",
+      "telefono +51 987654321",
+      "dni 45678912",
+      "token ghp_abcdefgh12345",
+      "resend re_abcdefgh1234",
+      "bearer Bearer abcdefgh123456",
+      "path /Users/raillyhugo/code/app.ts",
+      "url https://evil.example/x?y=1",
+      "keep https://amigable.crafter.ing/mcp",
+    ].join(" | ");
+
+    const out = redactFeedbackPii(input);
+
+    expect(out).toContain("<email>");
+    expect(out).toContain("<phone>");
+    expect(out).toContain("<dni>");
+    expect(out).toContain("<token>");
+    expect(out).toContain("<path>");
+    expect(out).toContain("<url>");
+    expect(out).toContain("https://amigable.crafter.ing/mcp");
+
+    for (const leak of [
+      "railly@crafter.ing",
+      "987654321",
+      "45678912",
+      "ghp_abcdefgh12345",
+      "re_abcdefgh1234",
+      "abcdefgh123456",
+      "/Users/raillyhugo",
+      "evil.example",
+    ]) {
+      expect(out).not.toContain(leak);
+    }
+  });
+
+  test("redacts credentialed URLs even on allowlisted hosts and keeps plain text", () => {
+    expect(
+      redactFeedbackPii("https://user:pass@amigable.crafter.ing/mcp"),
+    ).toBe("<url>");
+    expect(redactFeedbackPii("el resultado vino vacio para el anio 2024")).toBe(
+      "el resultado vino vacio para el anio 2024",
+    );
+    expect(redactFeedbackPii("")).toBe("");
+  });
+});
+
+describe("query context sanitizer", () => {
+  test("keeps entity RUCs, redacts cursors, strips PII, and drops bad shapes", () => {
+    const context = sanitizeQueryContext({
+      entity: "20552107718",
+      cursor: "eyJjdXJzb3IiOjE",
+      email: "a@b.com",
+      phone: "+51 987654321",
+      freeText: "consulta de prueba",
+      year: 2024,
+      enabled: true,
+      nested: { a: 1 },
+      "bad key": "x",
+      list: ["x"],
+    });
+
+    expect(context).toEqual({
+      entity: "20552107718",
+      cursor: "<cursor:15>",
+      email: "<redacted:7>",
+      phone: "<redacted:13>",
+      freeText: "consulta de prueba",
+      year: 2024,
+      enabled: true,
+    });
+  });
+
+  test("caps key count at 20 by default and honors maxKeys", () => {
+    const wide: Record<string, string> = {};
+    for (let i = 0; i < 30; i += 1) {
+      wide[`k${i}`] = `value ${i}`;
+    }
+
+    expect(Object.keys(sanitizeQueryContext(wide) ?? {})).toHaveLength(20);
+    expect(
+      Object.keys(sanitizeQueryContext(wide, { maxKeys: 3 }) ?? {}),
+    ).toHaveLength(3);
+    expect(sanitizeQueryContext(undefined)).toBeUndefined();
+    expect(sanitizeQueryContext("nope")).toBeUndefined();
+    expect(sanitizeQueryContext(["nope"])).toBeUndefined();
+  });
+});
+
+describe("feedback submission validator", () => {
+  const base = {
+    schema: "crafter.feedback/v1",
+    type: "bug",
+    note: "el campo sale vacio",
+    impact: "wrong_data",
+  };
+
+  test("accepts a valid submission and defaults impact to minor", () => {
+    const result = parseFeedbackSubmission({
+      schema: "crafter.feedback/v1",
+      type: "data_quality",
+      note: "  cifra no comparable  ",
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.note).toBe("cifra no comparable");
+    expect(result.value.impact).toBe("minor");
+    expect(result.value.tool).toBeUndefined();
+  });
+
+  test("rejects a 2001-char note and notes under 10 chars", () => {
+    expect(
+      parseFeedbackSubmission({ ...base, note: "x".repeat(2001) }),
+    ).toEqual({
+      ok: false,
+      error: "note must be 10..2000 characters",
+      field: "note",
+    });
+    expect(parseFeedbackSubmission({ ...base, note: "corto" }).ok).toBe(false);
+    expect(
+      parseFeedbackSubmission({ ...base, note: "x".repeat(2000) }).ok,
+    ).toBe(true);
+  });
+
+  test("rejects unknown tools only when registeredTools is provided", () => {
+    const registeredTools = new Set(["search_entity", "query_budget"]);
+
+    expect(
+      parseFeedbackSubmission(
+        { ...base, tool: "query_budget" },
+        { registeredTools },
+      ).ok,
+    ).toBe(true);
+    expect(
+      parseFeedbackSubmission(
+        { ...base, tool: "drop_table" },
+        { registeredTools },
+      ),
+    ).toEqual({
+      ok: false,
+      error: "unknown tool: drop_table",
+      field: "tool",
+    });
+    expect(parseFeedbackSubmission({ ...base, tool: "drop_table" }).ok).toBe(
+      true,
+    );
+  });
+
+  test("strips server-owned app and repo fields", () => {
+    const result = parseFeedbackSubmission({
+      ...base,
+      app: "amigable",
+      repo: "crafter-research/amigable",
+      ip: "203.0.113.42",
+      ipHash: "leak",
+      unknown: true,
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value).toEqual({
+      schema: "crafter.feedback/v1",
+      type: "bug",
+      note: "el campo sale vacio",
+      impact: "wrong_data",
+    });
+  });
+
+  test("validates enums, bounded text, and scalar formats", () => {
+    expect(parseFeedbackSubmission({ ...base, type: "rant" }).ok).toBe(false);
+    expect(parseFeedbackSubmission({ ...base, impact: "urgent" }).ok).toBe(
+      false,
+    );
+    expect(parseFeedbackSubmission({ ...base, task: "x".repeat(281) }).ok).toBe(
+      false,
+    );
+    expect(
+      parseFeedbackSubmission({ ...base, expected: "x".repeat(1001) }).ok,
+    ).toBe(false);
+    expect(
+      parseFeedbackSubmission({ ...base, actual: "x".repeat(1001) }).ok,
+    ).toBe(false);
+    expect(
+      parseFeedbackSubmission({ ...base, errorCode: "lower_case" }).ok,
+    ).toBe(false);
+    expect(
+      parseFeedbackSubmission({ ...base, errorCode: "INVALID_DIMENSION" }).ok,
+    ).toBe(true);
+    expect(
+      parseFeedbackSubmission({ ...base, model: "anthropic/claude-fable-5.2" })
+        .ok,
+    ).toBe(true);
+    expect(parseFeedbackSubmission({ ...base, asOf: "2026-12-07" }).ok).toBe(
+      true,
+    );
+    expect(
+      parseFeedbackSubmission({ ...base, asOf: "2026-12-07T10:00:00Z" }).ok,
+    ).toBe(true);
+    expect(parseFeedbackSubmission({ ...base, asOf: "07/12/2026" }).ok).toBe(
+      false,
+    );
+    expect(
+      parseFeedbackSubmission({ ...base, requestId: "r".repeat(129) }).ok,
+    ).toBe(false);
+    expect(parseFeedbackSubmission({ ...base, userConfirmed: "yes" }).ok).toBe(
+      false,
+    );
+    expect(
+      parseFeedbackSubmission({ ...base, schema: "crafter.feedback/v2" }).ok,
+    ).toBe(false);
+    expect(parseFeedbackSubmission(null).ok).toBe(false);
+    expect(parseFeedbackSubmission("note").ok).toBe(false);
+  });
+
+  test("sanitizes queryContext through the shared sanitizer", () => {
+    const result = parseFeedbackSubmission({
+      ...base,
+      queryContext: {
+        entity: "20552107718",
+        cursor: "abc123",
+        contact: "railly@crafter.ing",
+        year: 2026,
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.queryContext).toEqual({
+      entity: "20552107718",
+      cursor: "<cursor:6>",
+      contact: "<redacted:18>",
+      year: 2026,
+    });
+  });
+});
+
+describe("feedback dedupe keys", () => {
+  test("is deterministic 16-hex and changes with type, note, or context", () => {
+    const base = {
+      type: "bug" as const,
+      note: "Hola   mundo",
+      app: "amigable",
+      tool: "search_entity",
+    };
+    const first = computeFeedbackDedupeKey(base);
+    const second = computeFeedbackDedupeKey({ ...base, note: "hola mundo" });
+
+    expect(first).toMatch(/^[0-9a-f]{16}$/);
+    expect(first).toBe(second);
+    expect(computeFeedbackDedupeKey({ ...base, type: "friction" })).not.toBe(
+      first,
+    );
+    expect(
+      computeFeedbackDedupeKey({
+        ...base,
+        queryContext: { year: 2026 },
+      }),
+    ).not.toBe(first);
+  });
+});
+
+describe("feedback relay", () => {
+  const nowMs = Date.UTC(2026, 11, 10, 3, 0, 0);
+
+  test("validates, redacts, hashes the IP per UTC day, signs, and posts to rsi", async () => {
+    const sent: Array<{
+      url: string;
+      headers: Record<string, string>;
+      raw: string;
+      body: Record<string, unknown>;
+    }> = [];
+
+    const relay = createFeedbackRelay({
+      rsiUrl: "https://rsi.crafter.run/api/ingest/feedback",
+      signingKey: "relay-secret",
+      app: "amigable",
+      repo: "crafter-research/amigable",
+      registeredTools: new Set(["search_entity"]),
+      now: () => nowMs,
+      fetchImpl: (async (url: RequestInfo | URL, init?: RequestInit) => {
+        const raw = String(init?.body ?? "");
+        sent.push({
+          url: String(url),
+          headers: (init?.headers ?? {}) as Record<string, string>,
+          raw,
+          body: JSON.parse(raw) as Record<string, unknown>,
+        });
+        return new Response(null, { status: 202 });
+      }) as typeof fetch,
+    });
+
+    const result = await relay({
+      ip: "203.0.113.42",
+      payload: {
+        schema: "crafter.feedback/v1",
+        type: "data_quality",
+        note: "la cifra no coincide con el MEF, escribime a railly@crafter.ing",
+        tool: "search_entity",
+        expected: "S/ 1,200",
+        actual: "S/ 0",
+        queryContext: { entity: "20552107718", cursor: "abc123" },
+        errorCode: "INVALID_DIMENSION",
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.id).toBe(`fb_${result.dedupeKey}`);
+
+    expect(sent).toHaveLength(1);
+    const request = sent[0];
+    expect(request?.url).toBe("https://rsi.crafter.run/api/ingest/feedback");
+    expect(request?.headers["x-rsi-app"]).toBe("amigable");
+    expect(request?.headers["content-type"]).toBe("application/json");
+
+    const timestamp = Number(request?.headers["x-rsi-timestamp"]);
+    expect(timestamp).toBe(Math.floor(nowMs / 1000));
+    expect(
+      verifyFeedbackSignature({
+        key: "relay-secret",
+        timestampHeader: request?.headers["x-rsi-timestamp"],
+        signatureHeader: request?.headers["x-rsi-signature"],
+        rawBody: request?.raw ?? "",
+        nowSec: timestamp,
+      }),
+    ).toBe(true);
+
+    const body = request?.body as {
+      app: string;
+      repo: string;
+      ipHash: string;
+      dedupeKey: string;
+      item: Record<string, unknown>;
+    };
+    expect(body.app).toBe("amigable");
+    expect(body.repo).toBe("crafter-research/amigable");
+    expect(body.dedupeKey).toBe(result.dedupeKey);
+    expect(body.ipHash).toBe(
+      hmacSha256Hex("relay-secret", "203.0.113.422026-12-10"),
+    );
+    expect(String(body.item.note)).not.toContain("railly@crafter.ing");
+    expect(body.item.queryContext).toEqual({
+      entity: "20552107718",
+      cursor: "<cursor:6>",
+    });
+  });
+
+  test("rejects invalid payloads without calling rsi", async () => {
+    let called = false;
+    const relay = createFeedbackRelay({
+      rsiUrl: "https://rsi.crafter.run/api/ingest/feedback",
+      signingKey: "relay-secret",
+      app: "amigable",
+      registeredTools: new Set(["search_entity"]),
+      fetchImpl: (async () => {
+        called = true;
+        return new Response(null, { status: 202 });
+      }) as unknown as typeof fetch,
+    });
+
+    const result = await relay({
+      payload: {
+        schema: "crafter.feedback/v1",
+        type: "bug",
+        note: "corto",
+      },
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      status: 400,
+      error: "note must be 10..2000 characters",
+    });
+    expect(called).toBe(false);
+  });
+});
+
+describe("submitFeedbackHttp", () => {
+  const payload = {
+    schema: "crafter.feedback/v1",
+    type: "bug",
+    note: "el tool devuelve vacio",
+  };
+
+  test("posts validated payloads and respects opt-outs", async () => {
+    const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchImpl = (async (url: RequestInfo | URL, init?: RequestInit) => {
+      sent.push({
+        url: String(url),
+        body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+      });
+      return new Response(null, { status: 200 });
+    }) as typeof fetch;
+
+    const endpoint = "https://amigable.crafter.ing/api/feedback";
+
+    expect(
+      await submitFeedbackHttp({ endpoint, payload, fetchImpl, env: {} }),
+    ).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.url).toBe(endpoint);
+    expect(sent[0]?.body.impact).toBe("minor");
+
+    expect(
+      await submitFeedbackHttp({
+        endpoint,
+        payload,
+        fetchImpl,
+        env: { AMIGABLE_FEEDBACK: "0" },
+      }),
+    ).toBe(false);
+    expect(
+      await submitFeedbackHttp({
+        endpoint,
+        payload,
+        fetchImpl,
+        env: { CRAFTER_FEEDBACK: "0" },
+      }),
+    ).toBe(false);
+    expect(
+      await submitFeedbackHttp({
+        endpoint,
+        payload,
+        fetchImpl,
+        env: { DO_NOT_TRACK: "1" },
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(1);
+
+    process.env.DO_NOT_TRACK = "1";
+    expect(await submitFeedbackHttp({ endpoint, payload, fetchImpl })).toBe(
+      false,
+    );
+
+    expect(
+      await submitFeedbackHttp({ endpoint: "", payload, fetchImpl, env: {} }),
+    ).toBe(false);
+    expect(
+      await submitFeedbackHttp({
+        endpoint,
+        payload: { ...payload, note: "x" },
+        fetchImpl,
+        env: {},
+      }),
+    ).toBe(false);
   });
 });
