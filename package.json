@@ -1,6 +1,6 @@
 {
   "name": "@crafter/telemetry",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Zero-dependency observability primitives, MCP OpenTelemetry spans, Next.js instrumentation, AI SDK telemetry, Astro middleware, and client beacons for Crafter Station.",
   "type": "module",
   "license": "Apache-2.0",
@@ -66,12 +66,7 @@
       "import": "./dist/feedback.js"
     }
   },
-  "files": [
-    "dist",
-    "swift",
-    "README.md",
-    "LICENSE"
-  ],
+  "files": ["dist", "swift", "README.md", "LICENSE"],
   "scripts": {
     "build": "rm -rf dist && bunx tsc -p tsconfig.build.json",
     "typecheck": "bunx tsc --noEmit",

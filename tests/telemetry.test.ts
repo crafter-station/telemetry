@@ -1458,6 +1458,57 @@ describe("feedback submission validator", () => {
     );
   });
 
+  test("accepts optional taskOutcome separately from impact", () => {
+    const reported = parseFeedbackSubmission({
+      ...base,
+      impact: "minor",
+      taskOutcome: "worked_around",
+    });
+    expect(reported.ok).toBe(true);
+    if (!reported.ok) return;
+    expect(reported.value.impact).toBe("minor");
+    expect(reported.value.taskOutcome).toBe("worked_around");
+
+    for (const outcome of ["blocked", "worked_around", "friction"] as const) {
+      expect(
+        parseFeedbackSubmission({ ...base, taskOutcome: outcome }).ok,
+      ).toBe(true);
+    }
+
+    expect(
+      parseFeedbackSubmission({ ...base, taskOutcome: "succeeded" }),
+    ).toEqual({
+      ok: false,
+      error: "taskOutcome must be one of blocked, worked_around, friction",
+      field: "taskOutcome",
+    });
+    expect(parseFeedbackSubmission({ ...base, taskOutcome: "" }).ok).toBe(
+      false,
+    );
+    expect(parseFeedbackSubmission({ ...base, taskOutcome: 3 }).ok).toBe(false);
+  });
+
+  test("keeps taskOutcome absent for legacy submissions", () => {
+    const legacy = parseFeedbackSubmission(base);
+    expect(legacy.ok).toBe(true);
+    if (!legacy.ok) return;
+    expect("taskOutcome" in legacy.value).toBe(false);
+    expect(legacy.value).toEqual({
+      schema: "crafter.feedback/v1",
+      type: "bug",
+      note: "el campo sale vacio",
+      impact: "wrong_data",
+    });
+
+    const explicitNull = parseFeedbackSubmission({
+      ...base,
+      taskOutcome: null,
+    });
+    expect(explicitNull.ok).toBe(true);
+    if (!explicitNull.ok) return;
+    expect("taskOutcome" in explicitNull.value).toBe(false);
+  });
+
   test("strips server-owned app and repo fields", () => {
     const result = parseFeedbackSubmission({
       ...base,
@@ -1569,6 +1620,42 @@ describe("feedback dedupe keys", () => {
       }),
     ).not.toBe(first);
   });
+
+  test("keeps legacy keys stable and separates reported outcomes", () => {
+    const legacyInput = {
+      type: "bug" as const,
+      note: "Hola   mundo",
+      app: "amigable",
+      tool: "search_entity",
+    };
+    const legacyKey = computeFeedbackDedupeKey(legacyInput);
+    const expected = createHash("sha256")
+      .update("amigable|bug|search_entity|hola mundo|||")
+      .digest("hex")
+      .slice(0, 16);
+
+    expect(legacyKey).toBe(expected);
+    expect(
+      computeFeedbackDedupeKey({ ...legacyInput, taskOutcome: undefined }),
+    ).toBe(legacyKey);
+
+    const blocked = computeFeedbackDedupeKey({
+      ...legacyInput,
+      taskOutcome: "blocked",
+    });
+    const workedAround = computeFeedbackDedupeKey({
+      ...legacyInput,
+      taskOutcome: "worked_around",
+    });
+    expect(blocked).not.toBe(legacyKey);
+    expect(blocked).not.toBe(workedAround);
+    expect(
+      computeFeedbackDedupeKey({
+        ...legacyInput,
+        taskOutcome: "friction",
+      }),
+    ).not.toBe(blocked);
+  });
 });
 
 describe("feedback relay", () => {
@@ -1657,6 +1744,62 @@ describe("feedback relay", () => {
     });
   });
 
+  test("carries taskOutcome over the wire and separates outcomes", async () => {
+    const sent: Array<{
+      dedupeKey: string;
+      item: Record<string, unknown>;
+    }> = [];
+
+    const relay = createFeedbackRelay({
+      rsiUrl: "https://rsi.crafter.run/api/ingest/feedback",
+      signingKey: "relay-secret",
+      app: "amigable",
+      now: () => nowMs,
+      fetchImpl: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          dedupeKey: string;
+          item: Record<string, unknown>;
+        };
+        sent.push(parsed);
+        return new Response(null, { status: 202 });
+      }) as typeof fetch,
+    });
+
+    const basePayload = {
+      schema: "crafter.feedback/v1",
+      type: "friction",
+      note: "el agente no pudo completar el tramite en el portal",
+      impact: "confusing",
+    };
+
+    const legacy = await relay({ payload: basePayload });
+    const blocked = await relay({
+      payload: { ...basePayload, taskOutcome: "blocked" },
+    });
+    const workedAround = await relay({
+      payload: { ...basePayload, taskOutcome: "worked_around" },
+    });
+
+    expect(legacy.ok && blocked.ok && workedAround.ok).toBe(true);
+    if (!legacy.ok || !blocked.ok || !workedAround.ok) return;
+
+    expect(sent).toHaveLength(3);
+    expect("taskOutcome" in (sent[0]?.item ?? {})).toBe(false);
+    expect(sent[1]?.item.taskOutcome).toBe("blocked");
+    expect(sent[2]?.item.taskOutcome).toBe("worked_around");
+    expect(sent[1]?.item.impact).toBe("confusing");
+
+    expect(legacy.dedupeKey).toBe(
+      computeFeedbackDedupeKey({
+        app: "amigable",
+        type: "friction",
+        note: basePayload.note,
+      }),
+    );
+    expect(blocked.dedupeKey).not.toBe(legacy.dedupeKey);
+    expect(blocked.dedupeKey).not.toBe(workedAround.dedupeKey);
+  });
+
   test("rejects invalid payloads without calling rsi", async () => {
     let called = false;
     const relay = createFeedbackRelay({
@@ -1716,6 +1859,25 @@ describe("submitFeedbackHttp", () => {
     expect(
       await submitFeedbackHttp({
         endpoint,
+        payload: { ...payload, impact: "confusing", taskOutcome: "friction" },
+        fetchImpl,
+        env: {},
+      }),
+    ).toBe(true);
+    expect(sent[1]?.body.taskOutcome).toBe("friction");
+    expect(sent[1]?.body.impact).toBe("confusing");
+    expect(
+      await submitFeedbackHttp({
+        endpoint,
+        payload: { ...payload, taskOutcome: "gave_up" },
+        fetchImpl,
+        env: {},
+      }),
+    ).toBe(false);
+
+    expect(
+      await submitFeedbackHttp({
+        endpoint,
         payload,
         fetchImpl,
         env: { AMIGABLE_FEEDBACK: "0" },
@@ -1737,7 +1899,7 @@ describe("submitFeedbackHttp", () => {
         env: { DO_NOT_TRACK: "1" },
       }),
     ).toBe(false);
-    expect(sent).toHaveLength(1);
+    expect(sent).toHaveLength(2);
 
     process.env.DO_NOT_TRACK = "1";
     expect(await submitFeedbackHttp({ endpoint, payload, fetchImpl })).toBe(

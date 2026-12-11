@@ -19,9 +19,15 @@ export const FEEDBACK_IMPACTS = [
   "confusing",
   "minor",
 ] as const;
+export const FEEDBACK_TASK_OUTCOMES = [
+  "blocked",
+  "worked_around",
+  "friction",
+] as const;
 
 export type FeedbackType = (typeof FEEDBACK_TYPES)[number];
 export type FeedbackImpact = (typeof FEEDBACK_IMPACTS)[number];
+export type FeedbackTaskOutcome = (typeof FEEDBACK_TASK_OUTCOMES)[number];
 export type FeedbackQueryContext = Record<string, string | number | boolean>;
 
 export const MIN_NOTE_CHARS = 10;
@@ -33,7 +39,7 @@ export const MAX_REQUEST_ID_CHARS = 128;
 export const DEFAULT_SIGNATURE_SKEW_SEC = 300;
 export const DEFAULT_TIMEOUT_MS = 3000;
 
-const TELEMETRY_USER_AGENT = "crafter-telemetry/0.2.0";
+const TELEMETRY_USER_AGENT = "crafter-telemetry/0.2.1";
 const DEFAULT_IMPACT: FeedbackImpact = "minor";
 
 export interface FeedbackSubmissionV1 {
@@ -41,6 +47,7 @@ export interface FeedbackSubmissionV1 {
   type: FeedbackType;
   note: string;
   impact: FeedbackImpact;
+  taskOutcome?: FeedbackTaskOutcome;
   tool?: string;
   task?: string;
   expected?: string;
@@ -118,6 +125,13 @@ function isFeedbackImpact(value: unknown): value is FeedbackImpact {
   return (
     typeof value === "string" &&
     (FEEDBACK_IMPACTS as ReadonlyArray<string>).includes(value)
+  );
+}
+
+function isFeedbackTaskOutcome(value: unknown): value is FeedbackTaskOutcome {
+  return (
+    typeof value === "string" &&
+    (FEEDBACK_TASK_OUTCOMES as ReadonlyArray<string>).includes(value)
   );
 }
 
@@ -311,6 +325,17 @@ export function parseFeedbackSubmission(
     impact,
   };
 
+  if (input.taskOutcome !== undefined && input.taskOutcome !== null) {
+    if (!isFeedbackTaskOutcome(input.taskOutcome)) {
+      return {
+        ok: false,
+        error: `taskOutcome must be one of ${FEEDBACK_TASK_OUTCOMES.join(", ")}`,
+        field: "taskOutcome",
+      };
+    }
+    value.taskOutcome = input.taskOutcome;
+  }
+
   if (input.tool !== undefined && input.tool !== null) {
     if (typeof input.tool !== "string") {
       return { ok: false, error: "tool must be a string", field: "tool" };
@@ -436,6 +461,7 @@ export interface FeedbackDedupeInput {
   errorCode?: string;
   requestId?: string;
   queryContext?: FeedbackQueryContext;
+  taskOutcome?: FeedbackTaskOutcome;
 }
 
 function normalizeNote(note: string): string {
@@ -453,7 +479,7 @@ function serializeQueryContext(
 }
 
 export function computeFeedbackDedupeKey(input: FeedbackDedupeInput): string {
-  const payload = [
+  const parts = [
     (input.app ?? "").trim().toLowerCase(),
     input.type,
     (input.tool ?? "").trim().toLowerCase(),
@@ -461,8 +487,10 @@ export function computeFeedbackDedupeKey(input: FeedbackDedupeInput): string {
     (input.errorCode ?? "").trim().toUpperCase(),
     (input.requestId ?? "").trim(),
     serializeQueryContext(input.queryContext),
-  ].join("|");
-  return sha256Hex(payload).slice(0, 16);
+  ];
+  const taskOutcome = (input.taskOutcome ?? "").trim().toLowerCase();
+  if (taskOutcome) parts.push(`outcome=${taskOutcome}`);
+  return sha256Hex(parts.join("|")).slice(0, 16);
 }
 
 export function signFeedbackPayload(
@@ -660,6 +688,7 @@ export function createFeedbackRelay(
       errorCode: item.errorCode,
       requestId: request.requestId ?? item.requestId,
       queryContext: item.queryContext,
+      taskOutcome: item.taskOutcome,
     });
 
     const envelope = {
