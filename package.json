@@ -66,12 +66,18 @@
       "import": "./dist/feedback.js"
     }
   },
-  "files": ["dist", "swift", "README.md", "LICENSE"],
+  "files": [
+    "dist",
+    "swift",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
-    "build": "rm -rf dist && bunx tsc -p tsconfig.build.json",
-    "typecheck": "bunx tsc --noEmit",
-    "lint": "bunx biome check src tests",
-    "lint:fix": "bunx biome check --write src tests",
+    "build": "rm -rf dist && bun x tsc -p tsconfig.build.json",
+    "typecheck": "bun check",
+    "lint": "bun lint",
+    "format": "bun fmt src tests",
+    "format:check": "bun fmt src tests --check",
     "test": "bun test",
     "prepublishOnly": "bun run typecheck && bun run lint && bun test && bun run build"
   },
@@ -93,7 +99,6 @@
     }
   },
   "devDependencies": {
-    "@biomejs/biome": "^1.9.4",
     "@types/bun": "^1.2.15",
     "@types/node": "^22.15.0",
     "@vercel/otel": "^2.3.0",
