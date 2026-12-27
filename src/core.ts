@@ -27,18 +27,12 @@ export {
 export type { CrafterPlatform, ParsedTraceparent };
 
 export type TrafficSource =
-  | "bot"
-  | "agent"
-  | "prefetch"
-  | "monitor"
-  | "browser"
-  | "api";
+  "bot" | "agent" | "prefetch" | "monitor" | "browser" | "api";
 
 export type LogLevel = "info" | "warn" | "error";
 
 export type HeaderInput =
-  | Pick<Headers, "get">
-  | Record<string, string | null | undefined>;
+  Pick<Headers, "get"> | Record<string, string | null | undefined>;
 
 export interface CanonicalErrorRecord {
   name: string;
